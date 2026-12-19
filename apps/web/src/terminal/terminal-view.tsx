@@ -394,6 +394,8 @@ export function TerminalView(props: TerminalViewProps) {
           onCancel={() => setPaste(null)}
           onPaste={(text) => {
             pasted(text);
+            // What waited on the paste goes after it, never ahead (#2773): the phone card's Return.
+            paste?.after?.();
             setPaste(null);
             // The confirmed paste is the line now being typed: the terminal takes the keyboard back, as its keys do.
             askingForKeyboard(handle, softKeyboard);
