@@ -10,14 +10,15 @@ const field = (page: Page) =>
 /**
  * Starts a program that reads `bytes` raw bytes and reports them, with ESC as @, CR as ^ and LF as |, so the order of a
  * paste's markers, its lines and the Return that follows reads as text. `bracketed` turns bracketed paste on first.
- * READY is printed through %s so the echoed command line never matches it.
+ * READY and GOT are printed through %s, so the echoed command line, which the terminal shows too, never contains them: a
+ * check for GOT: then sees only what the program printed.
  */
 async function startReader(page: Page, terminal: Locator, bytes: number, bracketed: boolean): Promise<void> {
   const mode = bracketed ? "h" : "l";
   await page.keyboard.type(
     `printf '\\033[?2004${mode}'; stty raw -echo; printf 'R%sY\\r\\n' EAD; ` +
       `v=$(dd bs=1 count=${bytes} 2>/dev/null); stty sane; printf '\\033[?2004l'; ` +
-      `printf 'GOT:%s\\n' "$(printf '%s' "$v" | tr '\\033\\r\\n' '@^|')"\r`,
+      `printf '%s:%s\\n' GOT "$(printf '%s' "$v" | tr '\\033\\r\\n' '@^|')"\r`,
   );
   await expect(terminal).toContainText("READY", { timeout: 15_000 });
 }
