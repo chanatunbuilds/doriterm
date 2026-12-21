@@ -42,3 +42,13 @@ test("a draft of several lines is pasted, and Return waits until the paste is in
 test("with no terminal attached nothing is sent", () => {
   expect(() => sendDraft(null, "one\ntwo")).not.toThrow();
 });
+
+test("a draft of several lines returns the focus to the card once its Return is out (#2773)", () => {
+  const { port, order, held } = recording();
+  const refocused: string[] = [];
+  sendDraft(port, "one\ntwo", () => refocused.push(`focus after ${order.length} sends`));
+  expect(refocused).toEqual([]);
+  held[0]?.();
+  expect(order).toEqual(['paste:"one\\ntwo"', 'send:"\\r"']);
+  expect(refocused).toEqual(["focus after 2 sends"]);
+});

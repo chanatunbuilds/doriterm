@@ -258,7 +258,7 @@ export function PhoneKeys(props: PhoneKeysProps) {
                 accessory={mic}
                 className="w-full"
                 draftKey={current}
-                onSend={(text) => sendDraft(port.current, text)}
+                onSend={(text) => sendDraft(port.current, text, () => cardField.current?.focus())}
               />
             </div>
           ) : null}
