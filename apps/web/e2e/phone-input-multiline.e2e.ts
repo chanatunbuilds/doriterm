@@ -41,6 +41,8 @@ test("a program in bracketed paste gets a two-line draft as one paste, then Retu
   await writeTwoLines(page, "one", "two");
   await key(page, "Send").click();
   await expect(terminal).toContainText("GOT:@[200~one|two@[201~^", { timeout: 15_000 });
+  // No dialog in bracketed paste: the card's field keeps the focus, so the keyboard stays up.
+  await expect(field(page)).toBeFocused();
 });
 
 test("without bracketed paste, Return waits for paste protection's Paste and follows the lines", async ({ page }) => {
@@ -56,6 +58,8 @@ test("without bracketed paste, Return waits for paste protection's Paste and fol
   await expect(terminal).not.toContainText("GOT:");
   await dialog.getByRole("button", { name: "Paste" }).click();
   await expect(terminal).toContainText("GOT:one|two^", { timeout: 15_000 });
+  // After the dialog's Paste the focus goes back to the card's field, as after a Send with no dialog (#2773).
+  await expect(field(page)).toBeFocused();
 });
 
 test("a cancelled paste sends neither the draft nor its Return", async ({ page }) => {
