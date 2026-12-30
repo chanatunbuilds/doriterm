@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 
 type Run = {
   id: number;
@@ -110,18 +110,11 @@ function runLink(repo: string, run: Run) {
   return `[CI run ${run.id}](https://github.com/${repo}/actions/runs/${run.id}/attempts/${run.run_attempt})`;
 }
 
-async function report(api: Request, repo: string, red: Run, decision: Incident, current: () => Promise<boolean>) {
-  const reasons = {
-    multiple: "Several changes landed since green CI. No single culprit is known.",
-    "already-red": "Dev was already failing before this change.",
-    direct: "The tip is a direct push or an unrecognized merge.",
-    unknown: `No completed success or failure found within ${HISTORY_LIMIT} first parents.`,
-    "revert-commit": "The tip is itself a revert.",
-  };
+async function failedJobs(api: Request, run: Run, attempt: number) {
   const failed: string[] = [];
   const list = async (page: number) => {
     const { jobs } = await api<{ jobs: { name: string; conclusion: string }[] }>(
-      `actions/runs/${red.id}/attempts/${red.run_attempt}/jobs?per_page=100&page=${page}`,
+      `actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100&page=${page}`,
     );
     return jobs;
   };
@@ -131,6 +124,18 @@ async function report(api: Request, repo: string, red: Run, decision: Incident, 
         failed.push(job.name);
     }
   }
+  return failed;
+}
+
+async function report(api: Request, repo: string, red: Run, decision: Incident, current: () => Promise<boolean>) {
+  const reasons = {
+    multiple: "Several changes landed since green CI. No single culprit is known.",
+    "already-red": "Dev was already failing before this change.",
+    direct: "The tip is a direct push or an unrecognized merge.",
+    unknown: `No completed success or failure found within ${HISTORY_LIMIT} first parents.`,
+    "revert-commit": "The tip is itself a revert.",
+  };
+  const failed = await failedJobs(api, red, red.run_attempt);
   const lines = [
     `${runLink(repo, red)} failed at ${red.head_sha}. ${reasons[decision.kind]}`,
     `Failed jobs: ${failed.join(", ") || "none reported"}`,
@@ -156,7 +161,7 @@ async function report(api: Request, repo: string, red: Run, decision: Incident, 
   else await api("issues", { title: "Dev CI failed and needs investigation", body: `${marker}\n\n${body}` });
 }
 
-export async function reconcile(run: Run, repo: string, api: Request) {
+export async function reconcile(run: Run, repo: string, api: Request, summary: (line: string) => void = () => {}) {
   const latest = async (head: string) =>
     (
       await api<{ workflow_runs: Run[] }>(
@@ -168,6 +173,13 @@ export async function reconcile(run: Run, repo: string, api: Request) {
     run.conclusion === "success" &&
     ["push", "workflow_dispatch", "schedule"].includes(run.event)
   ) {
+    if (run.run_attempt > 1) {
+      // Attempt 1 failed and this rerun passed: the jobs that failed first were flaky.
+      const flaky = await failedJobs(api, run, 1);
+      summary(
+        `Flaky on dev CI run ${run.id} at ${run.head_sha}: ${flaky.join(", ") || "none reported"} failed on attempt 1 and passed on attempt ${run.run_attempt}.`,
+      );
+    }
     const issue = await incident(api);
     if (!issue) return;
     const live = run.event === "push" ? await latest(run.head_sha) : await api<Run>(`actions/runs/${run.id}`);
@@ -196,6 +208,12 @@ export async function reconcile(run: Run, repo: string, api: Request) {
   const decision = await assess(merge, (head) => api<Commit>(`commits/${head}`), latest);
   if (decision.kind !== "revert") {
     if (opening) await report(api, repo, red, decision, current);
+    return;
+  }
+  if (opening && red.run_attempt === 1) {
+    // A first failure may be flaky: rerun only its failed jobs. Attempt 2 decides; a rerun never repeats.
+    if (!(await current())) return;
+    await api(`actions/runs/${red.id}/rerun-failed-jobs`, {});
     return;
   }
   const parent = decision.baseline.head_sha;
@@ -259,13 +277,21 @@ if (import.meta.main) {
   const event = process.env["GITHUB_EVENT_PATH"];
   if (!repo || !event) throw new Error("Missing GitHub event");
   const { workflow_run } = JSON.parse(readFileSync(event, "utf8"));
-  await reconcile(workflow_run, repo, async (path, body, method) => {
-    const response = await fetch(`https://api.github.com/repos/${repo}/${path}`, {
-      method: method ?? (body ? "POST" : "GET"),
-      headers: { Authorization: `Bearer ${process.env["GITHUB_TOKEN"]}`, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
-    return response.status === 204 ? undefined : response.json();
-  });
+  const stepSummary = process.env["GITHUB_STEP_SUMMARY"];
+  await reconcile(
+    workflow_run,
+    repo,
+    async (path, body, method) => {
+      const response = await fetch(`https://api.github.com/repos/${repo}/${path}`, {
+        method: method ?? (body ? "POST" : "GET"),
+        headers: { Authorization: `Bearer ${process.env["GITHUB_TOKEN"]}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
+      return response.status === 204 ? undefined : response.json();
+    },
+    (line) => {
+      if (stepSummary) appendFileSync(stepSummary, `${line}\n`);
+    },
+  );
 }

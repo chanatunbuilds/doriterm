@@ -35,6 +35,8 @@ test("only the latest failed dev push at the tip qualifies", () => {
 
 async function simulate(run: typeof red, tree = "original", tip: string = sha, labels: { name: string }[] = []) {
   const writes: string[] = [];
+  // The latest CI run of the tip is the failing push itself, so its attempt is what the controller compares.
+  const failing = run.event === "push" ? run : red;
   await reconcile(run, "owner/repo", async <T>(path: string, body?: object) => {
     if (body) {
       writes.push(path);
@@ -42,11 +44,13 @@ async function simulate(run: typeof red, tree = "original", tip: string = sha, l
     }
     if (path.startsWith("actions/workflows/"))
       return {
-        workflow_runs: [path.includes("head_sha=parent") ? { ...red, head_sha: "parent", conclusion: "success" } : red],
+        workflow_runs: [
+          path.includes("head_sha=parent") ? { ...red, head_sha: "parent", conclusion: "success" } : failing,
+        ],
       } as T;
     if (path.startsWith("pulls?"))
       return (
-        run === red
+        run.event === "push"
           ? []
           : [{ number: 3, state: "open", labels, head: { sha: "revert" }, user: { login: "github-actions[bot]" } }]
       ) as T;
@@ -67,8 +71,14 @@ async function simulate(run: typeof red, tree = "original", tip: string = sha, l
   return writes;
 }
 
-test("a new failure opens a revert and starts full CI", async () => {
-  expect(await simulate(red)).toEqual(["git/commits", "git/refs", "pulls", "actions/workflows/ci.yml/dispatches"]);
+test("a first failure reruns its failed jobs and does not revert", async () => {
+  expect(await simulate(red)).toEqual(["actions/runs/1/rerun-failed-jobs"]);
+  expect(await simulate(red, "original", "newer")).toEqual([]);
+});
+test("a second failure at the tip opens a revert and starts full CI", async () => {
+  const second = { ...red, run_attempt: 2 };
+  expect(await simulate(second)).toEqual(["git/commits", "git/refs", "pulls", "actions/workflows/ci.yml/dispatches"]);
+  expect(await simulate(second, "original", "newer")).toEqual([]);
 });
 test("only green CI on the exact restore can land", async () => {
   expect(await simulate(green)).toEqual(["pulls/3/merge", "actions/workflows/ci.yml/dispatches"]);
@@ -169,6 +179,7 @@ test("missing and skipped results are transparent to the first-parent walk", asy
 test("only one change after a green first parent starts the restore", async () => {
   const f = fixture();
   f.runs.set(history[1][0], { ...red, id: 99, head_sha: history[1][0], conclusion: "success" });
+  f.runs.set(sha, { ...red, id: history[0][2], head_sha: sha, run_attempt: 2 });
   await f.run();
   expect(f.writes.map((w) => w.path)).toEqual([
     "git/commits",
@@ -285,6 +296,36 @@ test("failure to create an incident fails the controller", async () => {
   const f = fixture();
   f.state.fail = "issues";
   await expect(f.run()).rejects.toThrow("API unavailable");
+});
+
+test("a first failure that would restore reruns instead, and a rejected rerun fails the controller", async () => {
+  const f = fixture();
+  f.runs.set(history[1][0], { ...red, id: 99, head_sha: history[1][0], conclusion: "success" });
+  f.state.fail = `actions/runs/${history[0][2]}/rerun-failed-jobs`;
+  await expect(f.run()).rejects.toThrow("API unavailable");
+  expect(f.writes).toEqual([]);
+});
+
+test("a first failure is rerun once: its stale completion after the rerun does nothing", async () => {
+  const f = fixture();
+  f.runs.set(history[1][0], { ...red, id: 99, head_sha: history[1][0], conclusion: "success" });
+  const first = f.runs.get(sha);
+  if (!first) throw new Error("missing push");
+  f.runs.set(sha, { ...first, run_attempt: 2 });
+  await reconcile(first, "owner/repo", f.api);
+  expect(f.writes).toEqual([]);
+});
+
+test("a green second attempt opens nothing and records the flaky jobs in the summary", async () => {
+  const f = fixture();
+  const lines: string[] = [];
+  const success = { ...red, id: history[0][2], head_sha: sha, conclusion: "success", run_attempt: 2 };
+  f.runs.set(sha, success);
+  await reconcile(success, "owner/repo", f.api, (line) => lines.push(line));
+  expect(f.writes).toEqual([]);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("Check");
+  expect(lines[0]).not.toContain("Passing job");
 });
 
 for (const event of ["workflow_dispatch", "schedule"]) {
