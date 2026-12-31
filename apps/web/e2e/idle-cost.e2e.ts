@@ -123,12 +123,15 @@ test("a hidden page asks its host nothing and blinks no cursor while it is hidde
   const { terminal, cdp } = await quietTerminal(page);
   await cdp.send("Network.enable");
   // Every call the page makes (a JSON-RPC request, after the frame's binary header); a stream's credit for output
-  // already drawn is an answer, not a call, and may still be on its way as the page hides.
+  // already drawn is an answer, not a call, and may still be on its way as the page hides. A layout write names
+  // its document, so a failure says which one was written.
   const asked: string[] = [];
   cdp.on("Network.webSocketFrameSent", (event) => {
     const text = Buffer.from(event.response.payloadData, "base64").toString("latin1");
     const method = /"method":"([^"]+)"/.exec(text)?.[1];
-    if (method !== undefined) asked.push(method);
+    if (method === undefined) return;
+    const doc = method === "doc.set" ? /"name":"([^"]+)"/.exec(text)?.[1] : undefined;
+    asked.push(doc === undefined ? method : `${method} (${doc})`);
   });
   // Headless Chromium never reports a page hidden, so the page is told it is, as a switched-away tab is.
   await page.evaluate(() => {
@@ -138,7 +141,7 @@ test("a hidden page asks its host nothing and blinks no cursor while it is hidde
   });
   // Longer than every periodic read the page makes while it is shown (git facts every 5 s).
   await page.waitForTimeout(2 * WINDOW_MS);
-  expect(asked).toEqual([]);
+  expect(asked, `the hidden page asked its host: ${asked.join(", ")}`).toEqual([]);
   const blink = (): Promise<string[]> =>
     terminal.evaluate((element) =>
       (element.querySelector(".term-cursor-blink")?.getAnimations() ?? []).map((animation) => animation.playState),
